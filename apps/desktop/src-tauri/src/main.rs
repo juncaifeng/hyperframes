@@ -117,11 +117,26 @@ fn runtime_candidates(app: &tauri::AppHandle) -> Vec<PathBuf> {
     candidates
 }
 
+/// Tauri's resource_dir() returns a \\?\-prefixed verbatim path on Windows, which
+/// Node rejects when it is passed as a script argument (it lstat's the drive).
+fn plain_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 fn find_runtime(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let candidates = runtime_candidates(app);
     for dir in &candidates {
         if runtime_bin(dir).is_file() && dir.join(CLI_DIST_REL).is_file() {
-            return Ok(dir.clone());
+            return Ok(plain_path(dir.clone()));
         }
     }
     let checked: Vec<String> = candidates.iter().map(|dir| dir.display().to_string()).collect();
