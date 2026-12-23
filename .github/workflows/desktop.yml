@@ -1,0 +1,190 @@
+name: Desktop app (Windows)
+
+# Windows-first Tauri v2 PoC: bundles the built CLI + a pinned Node runtime as
+# Tauri resources, builds an unsigned NSIS installer, smoke-tests both the
+# release binary and the installed copy, and publishes a GitHub Release for
+# `desktop-v*` tags. All desktop artifacts are produced here, never locally.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - ".github/workflows/desktop.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - ".github/workflows/desktop.yml"
+    tags:
+      - "desktop-v*"
+
+permissions:
+  contents: read
+
+env:
+  HYPERFRAMES_NO_TELEMETRY: "1"
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  prereqs:
+    name: Build shared prerequisites
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: ./.github/actions/prepare-ffmpeg-bin
+      - name: Install dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+        run: bash scripts/ci/install-workspace-dependencies.sh
+      - name: Build platform-independent packages
+        env:
+          HF_SKIP_DTS: "1"
+        run: |
+          bun run --filter '@hyperframes/{parsers,lint,studio-server}' build
+          bun run --cwd packages/core build
+          bun run --filter @hyperframes/inspector build
+      - name: Pack prerequisites
+        run: |
+          tar -cf "$RUNNER_TEMP/desktop-prereqs.tar" \
+            packages/parsers/dist \
+            packages/lint/dist \
+            packages/studio-server/dist \
+            packages/core/dist \
+            packages/core/src/generated \
+            packages/inspector/dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-prereqs
+          path: ${{ runner.temp }}/desktop-prereqs.tar
+          retention-days: 1
+
+  build-windows:
+    name: Build Windows installer
+    needs: prereqs
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Install workspace dependencies
+        shell: pwsh
+        # Hoisted avoids Windows junction bugs; keep scripts off so no postinstall downloads run.
+        run: bun install --frozen-lockfile --ignore-scripts --linker=hoisted --cache-dir "$env:RUNNER_TEMP\bun-cache"
+
+      - name: Download shared prerequisites
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-prereqs
+          path: ${{ runner.temp }}
+
+      - name: Extract shared prerequisites
+        shell: pwsh
+        run: tar -xf "$env:RUNNER_TEMP\desktop-prereqs.tar"
+
+      - name: Build Studio and CLI
+        shell: pwsh
+        env:
+          HF_SKIP_DTS: "1"
+        run: |
+          bun run --filter '@hyperframes/{player,studio}' build
+          bun run --filter @hyperframes/cli build
+
+      - name: Stage bundled runtime (Node + CLI + Studio)
+        shell: pwsh
+        run: node apps/desktop/scripts/stage-runtime.mjs
+
+      - name: Generate app icons
+        shell: pwsh
+        run: node apps/desktop/scripts/make-icons.mjs
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Tauri app and NSIS installer
+        working-directory: apps/desktop
+        shell: pwsh
+        run: npx --yes @tauri-apps/cli@2.13.1 build
+
+      - name: Smoke test release binary (temporary project + server + HTTP 200)
+        shell: pwsh
+        run: |
+          ./apps/desktop/scripts/smoke-windows.ps1 `
+            -Exe "apps/desktop/src-tauri/target/release/hyperframes-desktop.exe" `
+            -OutFile "$env:RUNNER_TEMP\smoke-release.json"
+
+      - name: Smoke test installed copy (resources resolve inside the NSIS install)
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $installer) { Write-Host "::error::NSIS installer not found"; exit 1 }
+          Write-Host "installer: $($installer.FullName)"
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList "/S" -PassThru -Wait
+          if ($install.ExitCode -ne 0) { Write-Host "::error::installer exited with $($install.ExitCode)"; exit 1 }
+
+          $candidates = @(
+            (Join-Path $env:LOCALAPPDATA "HyperFrames Community\hyperframes-desktop.exe"),
+            (Join-Path $env:LOCALAPPDATA "hyperframes-desktop\hyperframes-desktop.exe")
+          )
+          $installed = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $installed) {
+            $installed = Get-ChildItem -Path $env:LOCALAPPDATA -Filter "hyperframes-desktop.exe" -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $installed) { Write-Host "::error::installed hyperframes-desktop.exe not found"; exit 1 }
+          Write-Host "installed exe: $installed"
+
+          ./apps/desktop/scripts/smoke-windows.ps1 -Exe $installed -OutFile "$env:RUNNER_TEMP\smoke-installed.json"
+
+          $uninstaller = Join-Path (Split-Path -Parent $installed) "uninstall.exe"
+          if (Test-Path -LiteralPath $uninstaller) {
+            Start-Process -FilePath $uninstaller -ArgumentList "/S" -PassThru -Wait | Out-Null
+          }
+
+      - name: Write checksum
+        id: checksum
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLower()
+          $shaPath = "$($installer.FullName).sha256"
+          "$hash  $($installer.Name)" | Set-Content -LiteralPath $shaPath -Encoding ascii
+          Write-Host "$hash  $($installer.Name)"
+          "sha_path=$shaPath" >> $env:GITHUB_OUTPUT
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hyperframes-desktop-windows-x64
+          path: |
+            apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+            apps/desktop/src-tauri/target/release/bundle/nsis/*.sha256
+            ${{ runner.temp }}/smoke-release.json
+            ${{ runner.temp }}/smoke-installed.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release (desktop-v* tags)
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $installer = Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          gh release create "${{ github.ref_name }}" @($installer.FullName, "$($installer.FullName).sha256") `
+            --title "HyperFrames Desktop ${{ github.ref_name }}" `
+            --generate-notes

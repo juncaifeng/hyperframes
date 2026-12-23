@@ -1,0 +1,16 @@
+[package]
+name = "hyperframes-desktop"
+version = "0.1.0"
+description = "Tauri v2 desktop shell for HyperFrames Studio (community PoC)"
+authors = ["HyperFrames contributors"]
+license = "Apache-2.0"
+edition = "2021"
+rust-version = "1.77.2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+url = "2"
+serde_json = "1"
