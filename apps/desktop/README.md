@@ -6,20 +6,30 @@ in GitHub Actions (see `.github/workflows/desktop.yml`). Windows x64 first.
 ## How it works
 
 ```
-Tauri window (WebView2)
-  └─ http://127.0.0.1:<free port>           ← Studio SPA + /api, served by the bundled CLI
-       └─ node.exe  (pinned, bundled resource)
-            └─ @hyperframes/cli/dist/cli.js preview <project> --no-open --foreground --port <n>
+Tauri window
+  ├─ WebView2 Fixed Version Runtime 159.0.4402.78 (bundled + trimmed, 739 MB)
+  │    └─ http://127.0.0.1:<free port>          ← Studio SPA + /api, served by the bundled CLI
+  └─ node.exe (pinned 22.22.3, bundled resource)
+       └─ @hyperframes/cli/dist/cli.js preview <project> --no-open --foreground --json --port <n>
 ```
 
 - The Rust shell (`src-tauri/src/main.rs`) finds the bundled runtime under Tauri's
   resource directory, picks a free loopback port, scaffolds a blank project once
-  (`hyperframes init ... --example blank`), starts `hyperframes preview`, waits for
-  HTTP 200 on `/`, then opens a WebView window on that URL.
+  (`hyperframes init ... --example blank`), starts `hyperframes preview`, reads the
+  `studioUrl` (with `hf_key`) from the lifecycle JSON, waits for HTTP 200 on it, then
+  opens a WebView window on that URL.
+- `bundle.windows.webviewInstallMode` is `{ "type": "fixedRuntime", "path": "webview2" }`.
+  Tauri copies `src-tauri/webview2` next to the executable and sets
+  `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` before creating the WebView, so the app does
+  **not** use the system WebView2 runtime. This matters: Studio's theme is built on
+  `light-dark()` / `oklch()` / `color-mix()`, which need Chromium 123+; an outdated
+  system runtime (e.g. 110) renders the UI with transparent backgrounds. The fixed
+  runtime is trimmed of DRM/PDF/Copilot/ML extras and non-EN/ZH locales.
 - On exit the Rust side kills the sidecar's process tree (`taskkill /T /F` on Windows).
 - Project folder resolution: `--project <dir>` / first positional arg → `HF_DESKTOP_PROJECT`
   → `%APPDATA%\com.hyperframes.desktop.community\workspace\my-video`.
 - Logs: `preview-sidecar.log` in the app log dir (and `%TEMP%\hf-desktop-smoke-*.log` for smoke runs).
+- Overrides for local debugging: `HF_DESKTOP_RUNTIME_DIR`, `HF_DESKTOP_WEBVIEW2_DIR`.
 
 ## What CI does (`.github/workflows/desktop.yml`)
 
@@ -28,19 +38,23 @@ Tauri window (WebView2)
 2. `build-windows` (windows-latest):
    - installs dependencies, builds `player`, `studio`, `cli`;
    - `scripts/stage-runtime.mjs` downloads the pinned Node (`22.22.3`, checksum-verified),
-     `npm pack`s `packages/cli`, and installs the tarball with production dependencies only
-     into `src-tauri/runtime/` (git-ignored);
+     `npm pack`s `packages/cli` and installs the tarball with production dependencies only
+     into `src-tauri/runtime/`; it also downloads the pinned WebView2 Fixed Version cab
+     (`159.0.4402.78 x64`, checksum-verified), expands it with `expand.exe`, trims it and
+     places it in `src-tauri/webview2/` (both git-ignored);
    - `scripts/make-icons.mjs` generates PNG + ICO icons (no dependencies);
    - `npx @tauri-apps/cli@2.13.1 build` builds the release exe and an unsigned NSIS installer
-     (`src-tauri/target/release/bundle/nsis/*-setup.exe`);
+     (`src-tauri/target/release/bundle/nsis/*-setup.exe`, roughly 200+ MB because of the
+     bundled WebView2 runtime);
    - smoke-tests the release binary and the silently installed copy via `--smoke`
-     (spawns sidecar → scaffolds temp project → waits for HTTP 200 → exits 0, writes JSON);
+     (checks the bundled runtime and WebView2 files exist, spawns sidecar → scaffolds temp
+     project → waits for HTTP 200 → exits 0, writes JSON with `runtime` and `webview2` paths);
    - uploads installer + sha256 + smoke JSON; on `desktop-v*` tags creates a GitHub Release.
 
 Trigger it with **Actions → Desktop app (Windows) → Run workflow**, or push a tag:
 
 ```bash
-git tag desktop-v0.1.0 && git push origin desktop-v0.1.0
+git tag desktop-v0.2.0 && git push origin desktop-v0.2.0
 ```
 
 The installer is **unsigned**: Windows SmartScreen will warn. Code signing needs a
@@ -52,19 +66,20 @@ Requires Bun + Node 22 + Rust + the repo built (`bun run build`). Local runs are
 debugging only — release artifacts come from CI.
 
 ```powershell
-node apps/desktop/scripts/stage-runtime.mjs
+node apps/desktop/scripts/stage-runtime.mjs   # stages runtime/ and webview2/
 node apps/desktop/scripts/make-icons.mjs
 cd apps/desktop
 npx @tauri-apps/cli@2.13.1 dev        # or: npx @tauri-apps/cli@2.13.1 build
 ```
 
-`HF_DESKTOP_RUNTIME_DIR` overrides where the Rust shell looks for `node.exe` + `app/`.
-
 ## Known limits of this PoC (next steps)
 
 - **Only Windows x64.** macOS (`macos-latest`, universal or arm64/x64) and Linux
-  (`ubuntu-22.04`, libwebkit2gtk-4.1, deb/AppImage) need their own staging (Node + CLI per OS)
-  and matrix legs.
+  (`ubuntu-22.04`, libwebkit2gtk-4.1, deb/AppImage) need their own staging (Node + CLI
+  per OS) and matrix legs; WebKitGTK on Linux would likewise need a recent engine for
+  the oklch/light-dark theme.
+- **Installer is large** (~200+ MB): Node 193 MB + WebView2 739 MB raw staged, compressed
+  by NSIS. A delta updater or bootstrapped-download strategy would shrink downloads.
 - **No Chrome / FFmpeg bundled.** The Studio UI works, but rendering needs
   `hyperframes browser ensure` (chrome-headless-shell) and FFmpeg/FFprobe on `PATH` or
   `HYPERFRAMES_FFMPEG_PATH` / `HYPERFRAMES_FFPROBE_PATH`. Bundling or first-run download is
@@ -73,7 +88,5 @@ npx @tauri-apps/cli@2.13.1 dev        # or: npx @tauri-apps/cli@2.13.1 build
   Authenticode, macOS Developer ID + notarization are not configured.
 - **Console subsystem is kept** in release builds so CI logs stay readable; switch to
   `windows_subsystem = "windows"` for all builds once `--smoke-out` covers diagnostics.
-- **WebView is WebView2**, not Chrome; preview features that depend on Chromium-only
-  APIs/codecs may differ. Rendering still uses chrome-headless-shell through the CLI.
 - **Trademark:** product name is "HyperFrames Community" to distinguish it from the
   official commercial Studio app.

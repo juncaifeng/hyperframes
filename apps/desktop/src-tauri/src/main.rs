@@ -148,6 +148,38 @@ fn find_runtime(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     ))
 }
 
+/// Directory of the WebView2 fixed runtime bundled with the app (Tauri sets
+/// WEBVIEW2_BROWSER_EXECUTABLE_FOLDER from `webviewInstallMode: fixedRuntime`).
+fn fixed_webview2_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(dir) = std::env::var("HF_DESKTOP_WEBVIEW2_DIR") {
+        if !dir.trim().is_empty() {
+            candidates.push(PathBuf::from(dir));
+        }
+    }
+    if let Ok(dir) = std::env::var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER") {
+        if !dir.trim().is_empty() {
+            candidates.push(PathBuf::from(dir));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("webview2"));
+            candidates.push(dir.join("resources/webview2"));
+        }
+    }
+    if let Ok(dir) = app.path().resource_dir() {
+        candidates.push(dir.join("webview2"));
+        candidates.push(dir.join("_up_/webview2"));
+    }
+    for dir in candidates {
+        if dir.join("msedgewebview2.exe").is_file() && dir.join("msedge.dll").is_file() {
+            return Some(plain_path(dir));
+        }
+    }
+    None
+}
+
 fn resolve_project(app: &tauri::AppHandle, explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(project) = explicit {
         return Ok(project);
@@ -388,11 +420,18 @@ fn json_escape(text: &str) -> String {
     out
 }
 
-fn run_smoke(args: &DesktopArgs, runtime_dir: &Path) -> ! {
+fn run_smoke(app: &tauri::AppHandle, args: &DesktopArgs, runtime_dir: &Path) -> ! {
     let project = std::env::temp_dir().join(format!("hf-desktop-smoke-{}", std::process::id()));
     let _ = fs::remove_dir_all(&project);
     let log_path = std::env::temp_dir().join(format!("hf-desktop-smoke-{}.log", std::process::id()));
+    let webview2_dir = fixed_webview2_dir(app);
     let outcome: Result<String, String> = (|| {
+        if webview2_dir.is_none() {
+            return Err(
+                "bundled WebView2 runtime not found (expected webview2/msedgewebview2.exe next to the executable)"
+                    .to_string(),
+            );
+        }
         ensure_project(runtime_dir, &project)?;
         let port = free_port()?;
         let mut child = spawn_preview(runtime_dir, &project, &log_path, port)?;
@@ -406,10 +445,15 @@ fn run_smoke(args: &DesktopArgs, runtime_dir: &Path) -> ! {
         Ok(url) => (true, url.clone()),
         Err(message) => (false, message.clone()),
     };
+    let webview2 = webview2_dir
+        .as_ref()
+        .map(|dir| json_escape(&dir.display().to_string()))
+        .unwrap_or_default();
     let payload = format!(
-        "{{\"ok\":{ok},\"detail\":\"{}\",\"runtime\":\"{}\"}}\n",
+        "{{\"ok\":{ok},\"detail\":\"{}\",\"runtime\":\"{}\",\"webview2\":\"{}\"}}\n",
         json_escape(&detail),
-        json_escape(&runtime_dir.display().to_string())
+        json_escape(&runtime_dir.display().to_string()),
+        webview2
     );
     if let Some(out) = &args.smoke_out {
         let _ = fs::write(out, payload);
@@ -424,7 +468,13 @@ fn main() {
             let handle = app.handle().clone();
             let runtime_dir = find_runtime(&handle).map_err(std::io::Error::other)?;
             if args.smoke {
-                run_smoke(&args, &runtime_dir);
+                run_smoke(&handle, &args, &runtime_dir);
+            }
+            if fixed_webview2_dir(&handle).is_none() {
+                return Err(std::io::Error::other(
+                    "bundled WebView2 runtime not found (expected webview2/msedgewebview2.exe next to the executable)",
+                )
+                .into());
             }
             let project = resolve_project(&handle, args.project.clone()).map_err(std::io::Error::other)?;
             ensure_project(&runtime_dir, &project).map_err(std::io::Error::other)?;

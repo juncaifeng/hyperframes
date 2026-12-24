@@ -2,5 +2,6 @@ node_modules/
 .stage-tmp/
 src-tauri/target/
 src-tauri/runtime/
+src-tauri/webview2/
 src-tauri/icons/
 src-tauri/gen/schemas/

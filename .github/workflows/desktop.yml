@@ -104,7 +104,7 @@ jobs:
           bun run --filter '@hyperframes/{player,studio}' build
           bun run --filter @hyperframes/cli build
 
-      - name: Stage bundled runtime (Node + CLI + Studio)
+      - name: Stage bundled runtime (Node + CLI + Studio + WebView2)
         shell: pwsh
         run: node apps/desktop/scripts/stage-runtime.mjs
 
