@@ -16,8 +16,67 @@ const CLI_DIST_REL: &str = "app/node_modules/@hyperframes/cli/dist/cli.js";
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const READY_POLL: Duration = Duration::from_millis(300);
 
+/// Windows Job Object that kills the sidecar when the app process dies, even on a
+/// crash or Task Manager kill (where the normal exit cleanup never runs).
+#[cfg(windows)]
+struct KillOnCloseJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for KillOnCloseJob {}
+#[cfg(windows)]
+unsafe impl Sync for KillOnCloseJob {}
+
+#[cfg(windows)]
+impl Drop for KillOnCloseJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+#[cfg(windows)]
+impl KillOnCloseJob {
+    fn attach(child: &Child) -> Option<Self> {
+        use std::ffi::c_void;
+        use std::mem::{size_of, zeroed};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let job = KillOnCloseJob(handle);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if configured == 0 {
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(job.0, child.as_raw_handle() as _);
+            if assigned == 0 {
+                return None;
+            }
+            Some(job)
+        }
+    }
+}
+
 struct SidecarState {
     child: Mutex<Option<Child>>,
+    #[cfg(windows)]
+    _job: Option<KillOnCloseJob>,
 }
 
 impl SidecarState {
@@ -486,9 +545,13 @@ fn main() {
             let log_path = log_dir.join("preview-sidecar.log");
             let port = free_port().map_err(std::io::Error::other)?;
             let mut child = spawn_preview(&runtime_dir, &project, &log_path, port).map_err(std::io::Error::other)?;
+            #[cfg(windows)]
+            let job = KillOnCloseJob::attach(&child);
             let preview = wait_for_ready(&mut child, &log_path).map_err(std::io::Error::other)?;
             app.manage(SidecarState {
                 child: Mutex::new(Some(child)),
+                #[cfg(windows)]
+                _job: job,
             });
             let parsed: Url = preview
                 .studio_url

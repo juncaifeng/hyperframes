@@ -26,6 +26,11 @@ Tauri window
   system runtime (e.g. 110) renders the UI with transparent backgrounds. The fixed
   runtime is trimmed of DRM/PDF/Copilot/ML extras and non-EN/ZH locales.
 - On exit the Rust side kills the sidecar's process tree (`taskkill /T /F` on Windows).
+  On Windows the sidecar is also placed in a Job Object with `KILL_ON_JOB_CLOSE`, so it
+  cannot outlive the app even if the app is crashed or killed from Task Manager.
+- Upgrades: the NSIS `NSIS_HOOK_PREINSTALL` hook (`src-tauri/windows/hooks.nsh`) closes a
+  running `hyperframes-desktop.exe` and any `runtime\node.exe` sidecar of this app before
+  files are copied, so the installer does not stop on a locked `runtime\node.exe`.
 - Project folder resolution: `--project <dir>` / first positional arg → `HF_DESKTOP_PROJECT`
   → `%APPDATA%\com.hyperframes.desktop.community\workspace\my-video`.
 - Logs: `preview-sidecar.log` in the app log dir (and `%TEMP%\hf-desktop-smoke-*.log` for smoke runs).
@@ -50,11 +55,13 @@ Tauri window
      (checks the bundled runtime and WebView2 files exist, spawns sidecar → scaffolds temp
      project → waits for HTTP 200 → exits 0, writes JSON with `runtime` and `webview2` paths);
    - uploads installer + sha256 + smoke JSON; on `desktop-v*` tags creates a GitHub Release.
+   - the installer's PREINSTALL hook stops a running app + sidecar first, so installing over
+     an open older version replaces files cleanly.
 
 Trigger it with **Actions → Desktop app (Windows) → Run workflow**, or push a tag:
 
 ```bash
-git tag desktop-v0.2.0 && git push origin desktop-v0.2.0
+git tag desktop-v0.2.1 && git push origin desktop-v0.2.1
 ```
 
 The installer is **unsigned**: Windows SmartScreen will warn. Code signing needs a
